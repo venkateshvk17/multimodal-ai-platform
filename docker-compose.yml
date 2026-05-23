@@ -1,0 +1,176 @@
+version: "3.9"
+
+services:
+  # ── PostgreSQL ────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: mm_postgres
+    environment:
+      POSTGRES_DB: multimodal_db
+      POSTGRES_USER: mmuser
+      POSTGRES_PASSWORD: mmpassword
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mmuser -d multimodal_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── ChromaDB Vector Store ─────────────────────────────────────
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: mm_chromadb
+    ports:
+      - "8001:8000"
+    volumes:
+      - chroma_data:/chroma/chroma
+    environment:
+      - ANONYMIZED_TELEMETRY=false
+
+  # ── FastAPI Gateway ───────────────────────────────────────────
+  api:
+    build:
+      context: ./services/api
+      dockerfile: Dockerfile
+    container_name: mm_api
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://mmuser:mmpassword@postgres:5432/multimodal_db
+      CHROMA_HOST: chromadb
+      CHROMA_PORT: 8000
+      AGENTS_URL: http://agents:8002
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      chromadb:
+        condition: service_started
+    volumes:
+      - ./services/api:/app
+      - uploads_data:/app/uploads
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ── LangGraph Agents ──────────────────────────────────────────
+  agents:
+    build:
+      context: ./services/agents
+      dockerfile: Dockerfile
+    container_name: mm_agents
+    ports:
+      - "8002:8002"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://mmuser:mmpassword@postgres:5432/multimodal_db
+      CHROMA_HOST: chromadb
+      CHROMA_PORT: 8000
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    depends_on:
+      - chromadb
+      - postgres
+    volumes:
+      - ./services/agents:/app
+      - uploads_data:/app/uploads
+
+  # ── Vision Service (YOLOv8 + OCR) ────────────────────────────
+  vision:
+    build:
+      context: ./services/vision
+      dockerfile: Dockerfile
+    container_name: mm_vision
+    ports:
+      - "8003:8003"
+    volumes:
+      - ./services/vision:/app
+      - uploads_data:/app/uploads
+
+  # ── Embeddings Service ────────────────────────────────────────
+  embeddings:
+    build:
+      context: ./services/embeddings
+      dockerfile: Dockerfile
+    container_name: mm_embeddings
+    ports:
+      - "8004:8004"
+    environment:
+      CHROMA_HOST: chromadb
+      CHROMA_PORT: 8000
+    volumes:
+      - ./services/embeddings:/app
+      - model_cache:/app/model_cache
+
+  # ── Streamlit UI ──────────────────────────────────────────────
+  ui:
+    build:
+      context: ./ui
+      dockerfile: Dockerfile
+    container_name: mm_ui
+    ports:
+      - "8501:8501"
+    environment:
+      API_URL: http://api:8000
+    depends_on:
+      - api
+    volumes:
+      - ./ui:/app
+
+  # ── MLflow ───────────────────────────────────────────────────
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.12.1
+    container_name: mm_mlflow
+    ports:
+      - "5000:5000"
+    command: >
+      mlflow server
+      --backend-store-uri postgresql://mmuser:mmpassword@postgres:5432/multimodal_db
+      --default-artifact-root /mlflow/artifacts
+      --host 0.0.0.0
+    volumes:
+      - mlflow_data:/mlflow/artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── Prometheus ────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: mm_prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+
+  # ── Grafana ───────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    container_name: mm_grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+    depends_on:
+      - prometheus
+
+volumes:
+  postgres_data:
+  chroma_data:
+  mlflow_data:
+  prometheus_data:
+  grafana_data:
+  uploads_data:
+  model_cache:
